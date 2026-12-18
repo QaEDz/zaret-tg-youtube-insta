@@ -1,5 +1,6 @@
 # Rust build artifacts
 rust-core/target/
+tg-proxy-core/target/
 **/target/
 
 # Android / Gradle build artifacts

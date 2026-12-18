@@ -3,9 +3,15 @@ package com.netrouter.android
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.SecureRandom
 
 data class RouterSettings(
     val listenPort: Int = 10808,
+    val tgEnabled: Boolean = true,
+    val tgPort: Int = 1443,
+    val tgSecret: String = "",
+    val tgCfEnabled: Boolean = true,
+    val tgCfMedia: Boolean = true,
     val youtubeEnabled: Boolean = true,
     val discordEnabled: Boolean = true,
     val instagramEnabled: Boolean = true,
@@ -24,6 +30,15 @@ data class RouterSettings(
     val upstreamPass: String = "",
     val customRulesText: String = "",
 ) {
+    fun tgSecretWithPrefix(): String {
+        val clean = tgSecret.trim().lowercase()
+        return if (clean.startsWith("dd") || clean.startsWith("ee")) clean else "dd$clean"
+    }
+
+    fun tgProxyLink(): String {
+        return "tg://proxy?server=127.0.0.1&port=$tgPort&secret=${tgSecretWithPrefix()}"
+    }
+
     fun toRustConfigJson(): String {
         val customRules = JSONArray()
         customRulesText.lineSequence()
@@ -117,30 +132,53 @@ data class RouterSettings(
 class SettingsStore(context: Context) {
     private val prefs = context.getSharedPreferences("netrouter_prefs", Context.MODE_PRIVATE)
 
-    fun load(): RouterSettings = RouterSettings(
-        listenPort = prefs.getInt("listen_port", 10808),
-        youtubeEnabled = prefs.getBoolean("youtube_enabled", true),
-        discordEnabled = prefs.getBoolean("discord_enabled", true),
-        instagramEnabled = prefs.getBoolean("instagram_enabled", true),
-        telegramExcluded = prefs.getBoolean("telegram_excluded", true),
-        instagramDpiFallback = prefs.getBoolean("instagram_dpi_fallback", false),
-        dpiEnabled = prefs.getBoolean("dpi_enabled", true),
-        dpiSplitPos = prefs.getInt("dpi_split_pos", 2),
-        dpiSplitSni = prefs.getBoolean("dpi_split_sni", true),
-        dpiDelayMs = prefs.getInt("dpi_delay_ms", 15),
-        blockQuicUdp443 = prefs.getBoolean("block_quic_udp_443", true),
-        upstreamEnabled = prefs.getBoolean("upstream_enabled", false),
-        upstreamScheme = prefs.getString("upstream_scheme", "socks5") ?: "socks5",
-        upstreamHost = prefs.getString("upstream_host", "") ?: "",
-        upstreamPort = prefs.getInt("upstream_port", 1080),
-        upstreamUser = prefs.getString("upstream_user", "") ?: "",
-        upstreamPass = prefs.getString("upstream_pass", "") ?: "",
-        customRulesText = prefs.getString("custom_rules", "") ?: "",
-    )
+    private fun generateHexSecret(): String {
+        val bytes = ByteArray(16)
+        SecureRandom().nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    fun load(): RouterSettings {
+        var secret = prefs.getString("tg_secret", "") ?: ""
+        if (secret.length != 32) {
+            secret = generateHexSecret()
+            prefs.edit().putString("tg_secret", secret).apply()
+        }
+        return RouterSettings(
+            listenPort = prefs.getInt("listen_port", 10808),
+            tgEnabled = prefs.getBoolean("tg_enabled", true),
+            tgPort = prefs.getInt("tg_port", 1443),
+            tgSecret = secret,
+            tgCfEnabled = prefs.getBoolean("tg_cf_enabled", true),
+            tgCfMedia = prefs.getBoolean("tg_cf_media", true),
+            youtubeEnabled = prefs.getBoolean("youtube_enabled", true),
+            discordEnabled = prefs.getBoolean("discord_enabled", true),
+            instagramEnabled = prefs.getBoolean("instagram_enabled", true),
+            telegramExcluded = prefs.getBoolean("telegram_excluded", true),
+            instagramDpiFallback = prefs.getBoolean("instagram_dpi_fallback", false),
+            dpiEnabled = prefs.getBoolean("dpi_enabled", true),
+            dpiSplitPos = prefs.getInt("dpi_split_pos", 2),
+            dpiSplitSni = prefs.getBoolean("dpi_split_sni", true),
+            dpiDelayMs = prefs.getInt("dpi_delay_ms", 15),
+            blockQuicUdp443 = prefs.getBoolean("block_quic_udp_443", true),
+            upstreamEnabled = prefs.getBoolean("upstream_enabled", false),
+            upstreamScheme = prefs.getString("upstream_scheme", "socks5") ?: "socks5",
+            upstreamHost = prefs.getString("upstream_host", "") ?: "",
+            upstreamPort = prefs.getInt("upstream_port", 1080),
+            upstreamUser = prefs.getString("upstream_user", "") ?: "",
+            upstreamPass = prefs.getString("upstream_pass", "") ?: "",
+            customRulesText = prefs.getString("custom_rules", "") ?: "",
+        )
+    }
 
     fun save(s: RouterSettings) {
         prefs.edit()
             .putInt("listen_port", s.listenPort)
+            .putBoolean("tg_enabled", s.tgEnabled)
+            .putInt("tg_port", s.tgPort)
+            .putString("tg_secret", s.tgSecret)
+            .putBoolean("tg_cf_enabled", s.tgCfEnabled)
+            .putBoolean("tg_cf_media", s.tgCfMedia)
             .putBoolean("youtube_enabled", s.youtubeEnabled)
             .putBoolean("discord_enabled", s.discordEnabled)
             .putBoolean("instagram_enabled", s.instagramEnabled)

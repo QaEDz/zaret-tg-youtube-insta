@@ -1,11 +1,16 @@
 package com.netrouter.android
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -111,10 +116,27 @@ class MainActivity : ComponentActivity() {
                         } else {
                             requestAndStartVpn()
                         }
-                    }
+                    },
+                    onOpenTgLink = { link -> openTelegramProxy(link) },
+                    onCopyTgLink = { link -> copyToClipboard(link) },
                 )
             }
         }
+    }
+
+    private fun openTelegramProxy(link: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link)))
+        } catch (_: Exception) {
+            copyToClipboard(link)
+            Toast.makeText(this, "Не удалось открыть Telegram — ссылка скопирована", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun copyToClipboard(text: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("Telegram Proxy", text))
+        Toast.makeText(this, "Ссылка скопирована", Toast.LENGTH_SHORT).show()
     }
 
     private fun requestAndStartVpn() {
@@ -141,13 +163,20 @@ private fun NetRouterApp(
     initialSettings: RouterSettings,
     onSaveSettings: (RouterSettings) -> Unit,
     onToggleVpn: (Boolean) -> Unit,
+    onOpenTgLink: (String) -> Unit,
+    onCopyTgLink: (String) -> Unit,
 ) {
     var tab by remember { mutableIntStateOf(0) }
     var settings by remember { mutableStateOf(initialSettings) }
     val isRunning by RouterVpnService.isRunning.collectAsState()
+    val tgRunning by RouterVpnService.tgRunning.collectAsState()
+    val tgLinkState by RouterVpnService.tgLink.collectAsState()
+    val tunnelRunning by RouterVpnService.tunnelRunning.collectAsState()
     val status by RouterVpnService.statusMessage.collectAsState()
     val stats by RouterVpnService.stats.collectAsState()
     val logs by RouterVpnService.logs.collectAsState()
+
+    val effectiveTgLink = tgLinkState.ifBlank { settings.tgProxyLink() }
 
     fun update(transform: (RouterSettings) -> RouterSettings) {
         val next = transform(settings)
@@ -194,10 +223,15 @@ private fun NetRouterApp(
             when (tab) {
                 0 -> DashboardTab(
                     isRunning = isRunning,
+                    tgRunning = tgRunning,
+                    tunnelRunning = tunnelRunning,
+                    tgLink = effectiveTgLink,
                     status = status,
                     stats = stats,
                     settings = settings,
-                    onToggleVpn = { onToggleVpn(isRunning) }
+                    onToggleVpn = { onToggleVpn(isRunning) },
+                    onOpenTgLink = { onOpenTgLink(effectiveTgLink) },
+                    onCopyTgLink = { onCopyTgLink(effectiveTgLink) },
                 )
                 1 -> ProxyAndDpiTab(
                     settings = settings,
@@ -216,10 +250,15 @@ private fun NetRouterApp(
 @Composable
 private fun DashboardTab(
     isRunning: Boolean,
+    tgRunning: Boolean,
+    tunnelRunning: Boolean,
+    tgLink: String,
     status: String,
     stats: RouterStats,
     settings: RouterSettings,
     onToggleVpn: () -> Unit,
+    onOpenTgLink: () -> Unit,
+    onCopyTgLink: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -227,9 +266,9 @@ private fun DashboardTab(
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("Unified NetRouter", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+        Text("zaret-tg-youtube-insta", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
         Text(
-            "Единый VpnService-маршрутизатор для YouTube, Discord, Instagram и Telegram",
+            "Telegram (MTProto WS) + YouTube / Discord (DPI Bypass) + Instagram (Upstream)",
             style = MaterialTheme.typography.bodySmall,
             color = Color.Gray
         )
@@ -245,6 +284,11 @@ private fun DashboardTab(
                     fontWeight = FontWeight.Bold
                 )
                 Text(status, style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    "TUN-мост (hev-socks5-tunnel): ${if (tunnelRunning) "активен" else "остановлен"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (tunnelRunning) Color(0xFF3DDC84) else Color.Gray
+                )
                 Spacer(Modifier.height(4.dp))
                 Button(
                     onClick = onToggleVpn,
@@ -253,7 +297,7 @@ private fun DashboardTab(
                         containerColor = if (isRunning) Color(0xFFE5534B) else MaterialTheme.colorScheme.primary
                     )
                 ) {
-                    Text(if (isRunning) "Остановить VPN-роутер" else "Запустить VPN-роутер")
+                    Text(if (isRunning) "Остановить всё" else "Запустить всё")
                 }
             }
         }
@@ -262,8 +306,54 @@ private fun DashboardTab(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
         ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Telegram MTProto Proxy", fontWeight = FontWeight.SemiBold)
+                    Text(
+                        if (tgRunning) "● Активен" else "○ Выкл",
+                        color = if (tgRunning) Color(0xFF3DDC84) else Color.Gray,
+                        fontSize = 12.sp
+                    )
+                }
+                Text(
+                    "127.0.0.1:${settings.tgPort}  •  ${settings.tgSecretWithPrefix().take(12)}…",
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    color = Color(0xFFD0D7DE)
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = onOpenTgLink,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Подключить в TG")
+                    }
+                    OutlinedButton(
+                        onClick = onCopyTgLink,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Скопировать")
+                    }
+                }
+                Text(
+                    tgLink,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.sp,
+                    color = Color.Gray
+                )
+            }
+        }
+
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Статистика соединений", fontWeight = FontWeight.SemiBold)
+                Text("Статистика TUN-роутера", fontWeight = FontWeight.SemiBold)
                 StatRow("Активные", stats.connectionsActive.toString())
                 StatRow("Всего", stats.connectionsTotal.toString())
                 StatRow("DPI Bypass (YouTube/Discord)", stats.routedDpiBypass.toString())
@@ -272,29 +362,6 @@ private fun DashboardTab(
                 StatRow("Заблокировано", stats.routedBlocked.toString())
                 StatRow("Ошибки", stats.connectionsFailed.toString())
                 StatRow("Трафик ↑ / ↓", "${formatBytes(stats.bytesUp)} / ${formatBytes(stats.bytesDown)}")
-            }
-        }
-
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-        ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Активная схема", fontWeight = FontWeight.SemiBold)
-                Text("• YouTube: ${if (settings.youtubeEnabled) "DPI Bypass" else "Выключен"}")
-                Text("• Discord: ${if (settings.discordEnabled) "DPI Bypass" else "Выключен"}")
-                Text(
-                    "• Instagram: " + when {
-                        !settings.instagramEnabled -> "Выключен"
-                        settings.upstreamEnabled && settings.upstreamHost.isNotBlank() ->
-                            "Upstream ${settings.upstreamScheme.uppercase()}"
-                        settings.instagramDpiFallback -> "DPI Bypass (резерв)"
-                        else -> "Нужен upstream-прокси"
-                    }
-                )
-                Text(
-                    "• Telegram: ${if (settings.telegramExcluded) "Исключён из VPN (совместим с tg-ws-proxy)" else "Через VPN"}"
-                )
             }
         }
     }
@@ -406,12 +473,18 @@ private fun ServicesTab(
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("Маршрутизация сервисов", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-        Text(
-            "Split tunneling по пакетам Android. Telegram по умолчанию исключён, чтобы tg-ws-proxy-android мог работать одновременно.",
-            style = MaterialTheme.typography.bodySmall,
-            color = Color.Gray
-        )
+        Text("Сервисы", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+        ToggleRow("Telegram MTProto WS Proxy (порт ${settings.tgPort})", settings.tgEnabled) { v ->
+            onUpdate { it.copy(tgEnabled = v) }
+        }
+        ToggleRow("Telegram: Cloudflare CDN", settings.tgCfEnabled) { v ->
+            onUpdate { it.copy(tgCfEnabled = v) }
+        }
+        ToggleRow("Telegram: Cloudflare для медиа", settings.tgCfMedia) { v ->
+            onUpdate { it.copy(tgCfMedia = v) }
+        }
+        Spacer(Modifier.height(6.dp))
+        Text("VPN Split Tunneling", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
         ToggleRow("YouTube (DPI Bypass)", settings.youtubeEnabled) { v ->
             onUpdate { it.copy(youtubeEnabled = v) }
         }
@@ -421,7 +494,7 @@ private fun ServicesTab(
         ToggleRow("Instagram (Upstream Proxy)", settings.instagramEnabled) { v ->
             onUpdate { it.copy(instagramEnabled = v) }
         }
-        ToggleRow("Instagram: пробовать DPI, если прокси не задан", settings.instagramDpiFallback) { v ->
+        ToggleRow("Instagram: DPI fallback без прокси", settings.instagramDpiFallback) { v ->
             onUpdate { it.copy(instagramDpiFallback = v) }
         }
         ToggleRow("Исключить Telegram из VPN", settings.telegramExcluded) { v ->
@@ -435,7 +508,7 @@ private fun LogsTab(logs: List<String>) {
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Журнал Rust-движка", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
         if (logs.isEmpty()) {
-            Text("Логов пока нет. Запустите VPN-роутер.", color = Color.Gray)
+            Text("Логов пока нет. Запустите сервисы.", color = Color.Gray)
         } else {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
