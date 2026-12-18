@@ -1,21 +1,22 @@
 use crate::config::{RouteAction, RouterConfig};
 use crate::dpi::write_with_dpi_split;
 use crate::router::decide_route;
-use crate::state::{LogRing, RouterStats};
+use crate::state::{protect_udp, LogRing, RouterStats};
 use crate::tls_sni::{find_http_host, parse_tls_sni};
 use crate::upstream::{connect_direct, connect_via_upstream, TargetAddr};
 use parking_lot::RwLock;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_util::sync::CancellationToken;
 
 const FIRST_PACKET_TIMEOUT_MS: u64 = 1500;
 const FIRST_PACKET_MAX_BYTES: usize = 16 * 1024;
+const UDP_BUF_SIZE: usize = 65535;
 
 pub struct RouterContext {
     pub config: RwLock<RouterConfig>,
@@ -33,6 +34,11 @@ impl RouterContext {
     }
 }
 
+enum SocksCommand {
+    Connect(TargetAddr),
+    UdpAssociate,
+}
+
 pub async fn run_socks_server(
     ctx: Arc<RouterContext>,
     listener: TcpListener,
@@ -42,7 +48,8 @@ pub async fn run_socks_server(
         .local_addr()
         .map(|a| a.to_string())
         .unwrap_or_else(|_| "unknown".into());
-    ctx.logs.push("INFO", &format!("SOCKS5 router listening on {local_addr}"));
+    ctx.logs
+        .push("INFO", &format!("SOCKS5 router listening on {local_addr}"));
 
     loop {
         tokio::select! {
@@ -89,11 +96,20 @@ async fn handle_socks_client(
     ctx.stats.connections_active.fetch_add(1, Ordering::Relaxed);
     let _guard = ActiveGuard(&ctx.stats);
 
-    let target = match socks5_server_handshake(&mut client).await {
-        Ok(t) => t,
+    let cmd = match socks5_server_handshake(&mut client).await {
+        Ok(c) => c,
         Err(err) => {
             ctx.stats.connections_failed.fetch_add(1, Ordering::Relaxed);
-            ctx.logs.push("DEBUG", &format!("SOCKS5 handshake failed: {err}"));
+            ctx.logs
+                .push("DEBUG", &format!("SOCKS5 handshake failed: {err}"));
+            return;
+        }
+    };
+
+    let target = match cmd {
+        SocksCommand::Connect(t) => t,
+        SocksCommand::UdpAssociate => {
+            handle_udp_associate(Arc::clone(&ctx), client, cancel).await;
             return;
         }
     };
@@ -144,7 +160,11 @@ async fn handle_socks_client(
             ctx.stats.routed_blocked.fetch_add(1, Ordering::Relaxed);
             ctx.logs.push(
                 "INFO",
-                &format!("BLOCK {display_host}:{} ({})", target.port(), decision.matched_rule),
+                &format!(
+                    "BLOCK {display_host}:{} ({})",
+                    target.port(),
+                    decision.matched_rule
+                ),
             );
             return;
         }
@@ -166,7 +186,11 @@ async fn handle_socks_client(
             ctx.stats.routed_dpi_bypass.fetch_add(1, Ordering::Relaxed);
             ctx.logs.push(
                 "INFO",
-                &format!("DPI_BYPASS {display_host}:{} ({})", target.port(), decision.matched_rule),
+                &format!(
+                    "DPI_BYPASS {display_host}:{} ({})",
+                    target.port(),
+                    decision.matched_rule
+                ),
             );
             match connect_direct(&target, cfg.direct_timeout_ms).await {
                 Ok(s) => s,
@@ -174,7 +198,10 @@ async fn handle_socks_client(
                     ctx.stats.connections_failed.fetch_add(1, Ordering::Relaxed);
                     ctx.logs.push(
                         "WARN",
-                        &format!("DPI_BYPASS connect failed {display_host}:{}: {err}", target.port()),
+                        &format!(
+                            "DPI_BYPASS connect failed {display_host}:{}: {err}",
+                            target.port()
+                        ),
                     );
                     return;
                 }
@@ -184,7 +211,11 @@ async fn handle_socks_client(
             ctx.stats.routed_upstream.fetch_add(1, Ordering::Relaxed);
             ctx.logs.push(
                 "INFO",
-                &format!("UPSTREAM {display_host}:{} ({})", target.port(), decision.matched_rule),
+                &format!(
+                    "UPSTREAM {display_host}:{} ({})",
+                    target.port(),
+                    decision.matched_rule
+                ),
             );
             match connect_via_upstream(&upstream_target, &cfg.upstream).await {
                 Ok(s) => s,
@@ -215,7 +246,10 @@ async fn handle_socks_client(
             ctx.stats.connections_failed.fetch_add(1, Ordering::Relaxed);
             ctx.logs.push(
                 "WARN",
-                &format!("initial write failed {display_host}:{}: {err}", target.port()),
+                &format!(
+                    "initial write failed {display_host}:{}: {err}",
+                    target.port()
+                ),
             );
             return;
         }
@@ -235,7 +269,166 @@ async fn handle_socks_client(
     }
 }
 
-async fn socks5_server_handshake(stream: &mut TcpStream) -> io::Result<TargetAddr> {
+async fn handle_udp_associate(
+    ctx: Arc<RouterContext>,
+    mut tcp_ctrl: TcpStream,
+    cancel: CancellationToken,
+) {
+    let local_udp = match UdpSocket::bind("127.0.0.1:0").await {
+        Ok(s) => s,
+        Err(err) => {
+            ctx.logs
+                .push("WARN", &format!("UDP_ASSOC local bind failed: {err}"));
+            return;
+        }
+    };
+    let local_port = match local_udp.local_addr() {
+        Ok(a) => a.port(),
+        Err(_) => return,
+    };
+
+    // Reply with bound local UDP address 127.0.0.1:local_port
+    let reply = [
+        0x05,
+        0x00,
+        0x00,
+        0x01,
+        127,
+        0,
+        0,
+        1,
+        (local_port >> 8) as u8,
+        (local_port & 0xff) as u8,
+    ];
+    if tcp_ctrl.write_all(&reply).await.is_err() || tcp_ctrl.flush().await.is_err() {
+        return;
+    }
+
+    let remote_v4 = match UdpSocket::bind("0.0.0.0:0").await {
+        Ok(s) => s,
+        Err(err) => {
+            ctx.logs
+                .push("WARN", &format!("UDP_ASSOC remote bind failed: {err}"));
+            return;
+        }
+    };
+    protect_udp(&remote_v4);
+    ctx.logs
+        .push("INFO", &format!("UDP_ASSOC bound 127.0.0.1:{local_port}"));
+
+    let mut client_peer: Option<SocketAddr> = None;
+    let mut ctrl_buf = [0u8; 64];
+    let mut in_buf = vec![0u8; UDP_BUF_SIZE];
+    let mut out_buf = vec![0u8; UDP_BUF_SIZE];
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            ctrl_res = tcp_ctrl.read(&mut ctrl_buf) => {
+                match ctrl_res {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            recv_res = local_udp.recv_from(&mut in_buf) => {
+                let Ok((n, src)) = recv_res else { break };
+                client_peer = Some(src);
+                if let Some((target, payload)) = parse_socks5_udp_packet(&in_buf[..n]) {
+                    let dst_port = target.port();
+                    if dst_port == 443 && ctx.config.read().dpi.block_quic_udp_443 {
+                        ctx.stats.routed_blocked.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    if let Some(dst_addr) = resolve_udp_target(&target).await {
+                        if dst_addr.is_ipv4() && remote_v4.send_to(payload, dst_addr).await.is_ok() {
+                            ctx.stats.bytes_up.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            resp_res = remote_v4.recv_from(&mut out_buf) => {
+                let Ok((n, from_addr)) = resp_res else { break };
+                if let Some(peer) = client_peer {
+                    let pkt = build_socks5_udp_packet(from_addr, &out_buf[..n]);
+                    if local_udp.send_to(&pkt, peer).await.is_ok() {
+                        ctx.stats.bytes_down.fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_socks5_udp_packet(buf: &[u8]) -> Option<(TargetAddr, &[u8])> {
+    if buf.len() < 4 || buf[2] != 0x00 {
+        return None;
+    }
+    match buf[3] {
+        0x01 => {
+            if buf.len() < 10 {
+                return None;
+            }
+            let ip = IpAddr::V4(Ipv4Addr::new(buf[4], buf[5], buf[6], buf[7]));
+            let port = u16::from_be_bytes([buf[8], buf[9]]);
+            Some((TargetAddr::Ip(ip, port), &buf[10..]))
+        }
+        0x04 => {
+            if buf.len() < 22 {
+                return None;
+            }
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&buf[4..20]);
+            let ip = IpAddr::V6(Ipv6Addr::from(octets));
+            let port = u16::from_be_bytes([buf[20], buf[21]]);
+            Some((TargetAddr::Ip(ip, port), &buf[22..]))
+        }
+        0x03 => {
+            if buf.len() < 5 {
+                return None;
+            }
+            let dlen = buf[4] as usize;
+            let end = 5usize.checked_add(dlen)?.checked_add(2)?;
+            if buf.len() < end {
+                return None;
+            }
+            let domain = std::str::from_utf8(&buf[5..5 + dlen]).ok()?.to_string();
+            let port = u16::from_be_bytes([buf[5 + dlen], buf[6 + dlen]]);
+            Some((TargetAddr::Domain(domain, port), &buf[end..]))
+        }
+        _ => None,
+    }
+}
+
+fn build_socks5_udp_packet(from: SocketAddr, data: &[u8]) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(22 + data.len());
+    pkt.extend_from_slice(&[0x00, 0x00, 0x00]); // RSV + FRAG=0
+    match from {
+        SocketAddr::V4(v4) => {
+            pkt.push(0x01);
+            pkt.extend_from_slice(&v4.ip().octets());
+            pkt.extend_from_slice(&v4.port().to_be_bytes());
+        }
+        SocketAddr::V6(v6) => {
+            pkt.push(0x04);
+            pkt.extend_from_slice(&v6.ip().octets());
+            pkt.extend_from_slice(&v6.port().to_be_bytes());
+        }
+    }
+    pkt.extend_from_slice(data);
+    pkt
+}
+
+async fn resolve_udp_target(target: &TargetAddr) -> Option<SocketAddr> {
+    match target {
+        TargetAddr::Ip(ip, port) => Some(SocketAddr::new(*ip, *port)),
+        TargetAddr::Domain(domain, port) => {
+            let addrs = tokio::net::lookup_host((domain.as_str(), *port)).await.ok()?;
+            addrs.into_iter().find(|a| a.is_ipv4())
+        }
+    }
+}
+
+async fn socks5_server_handshake(stream: &mut TcpStream) -> io::Result<SocksCommand> {
     let mut head = [0u8; 2];
     stream.read_exact(&mut head).await?;
     if head[0] != 0x05 {
@@ -253,14 +446,21 @@ async fn socks5_server_handshake(stream: &mut TcpStream) -> io::Result<TargetAdd
     let mut req_head = [0u8; 4];
     stream.read_exact(&mut req_head).await?;
     if req_head[0] != 0x05 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid SOCKS5 request"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid SOCKS5 request",
+        ));
     }
-    if req_head[1] != 0x01 {
-        // Only CONNECT is supported on TCP listener.
+
+    let cmd = req_head[1];
+    if cmd != 0x01 && cmd != 0x03 {
         let _ = stream
             .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             .await;
-        return Err(io::Error::new(io::ErrorKind::Unsupported, "only CONNECT supported"));
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("unsupported SOCKS5 cmd {cmd}"),
+        ));
     }
 
     let target = match req_head[3] {
@@ -299,12 +499,16 @@ async fn socks5_server_handshake(stream: &mut TcpStream) -> io::Result<TargetAdd
         }
     };
 
+    if cmd == 0x03 {
+        return Ok(SocksCommand::UdpAssociate);
+    }
+
     // Send success reply immediately so client transmits its TLS ClientHello for SNI sniffing.
     stream
         .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         .await?;
     stream.flush().await?;
-    Ok(target)
+    Ok(SocksCommand::Connect(target))
 }
 
 #[cfg(test)]
@@ -337,14 +541,12 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             if let Ok((mut sock, _)) = listener.accept().await {
-                // Consume greeting & reply no-auth
                 let mut head = [0u8; 2];
                 sock.read_exact(&mut head).await.unwrap();
                 let mut methods = vec![0u8; head[1] as usize];
                 sock.read_exact(&mut methods).await.unwrap();
                 sock.write_all(&[0x05, 0x00]).await.unwrap();
 
-                // Read CONNECT request (expect domain target)
                 let mut req = [0u8; 4];
                 sock.read_exact(&mut req).await.unwrap();
                 assert_eq!(req[1], 0x01);
@@ -398,7 +600,6 @@ mod tests {
         client.read_exact(&mut g_reply).await.unwrap();
         assert_eq!(g_reply, [0x05, 0x00]);
 
-        // Connect using raw IPv4 of echo_addr so router MUST sniff SNI.
         let ip_bytes = match echo_addr.ip() {
             IpAddr::V4(v4) => v4.octets(),
             _ => panic!("expected ipv4"),
@@ -414,9 +615,17 @@ mod tests {
 
         let hello = build_test_client_hello("rr2---sn.googlevideo.com");
         client.write_all(&hello).await.unwrap();
-        let mut echoed = vec![0u8; hello.len()];
+        // tlsrec splits the single TLS record into two records (+5 bytes header)
+        let mut echoed = vec![0u8; hello.len() + 5];
         client.read_exact(&mut echoed).await.unwrap();
-        assert_eq!(echoed, hello);
+
+        let len1 = u16::from_be_bytes([echoed[3], echoed[4]]) as usize;
+        let rec2_start = 5 + len1;
+        let len2 = u16::from_be_bytes([echoed[rec2_start + 3], echoed[rec2_start + 4]]) as usize;
+        let mut reassembled = Vec::new();
+        reassembled.extend_from_slice(&echoed[5..rec2_start]);
+        reassembled.extend_from_slice(&echoed[rec2_start + 5..rec2_start + 5 + len2]);
+        assert_eq!(reassembled, &hello[5..]);
 
         let snap = ctx.stats.snapshot();
         assert_eq!(snap.routed_dpi_bypass, 1);
@@ -467,6 +676,69 @@ mod tests {
 
         let snap = ctx.stats.snapshot();
         assert_eq!(snap.routed_upstream, 1);
+
+        cancel.cancel();
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_associate_forwards_dns_and_blocks_quic_443() {
+        // Local UDP echo server simulating DNS responder
+        let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = udp_echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            while let Ok((n, peer)) = udp_echo.recv_from(&mut buf).await {
+                let _ = udp_echo.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        let router_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let router_addr = router_listener.local_addr().unwrap();
+        let ctx = Arc::new(RouterContext::new(RouterConfig::default()));
+        let cancel = CancellationToken::new();
+        let server_task = tokio::spawn(run_socks_server(
+            Arc::clone(&ctx),
+            router_listener,
+            cancel.clone(),
+        ));
+
+        let mut tcp = TcpStream::connect(router_addr).await.unwrap();
+        tcp.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut g_reply = [0u8; 2];
+        tcp.read_exact(&mut g_reply).await.unwrap();
+
+        // CMD = 0x03 (UDP ASSOCIATE)
+        tcp.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut u_reply = [0u8; 10];
+        tcp.read_exact(&mut u_reply).await.unwrap();
+        assert_eq!(u_reply[1], 0x00);
+        let relay_port = u16::from_be_bytes([u_reply[8], u_reply[9]]);
+        let relay_addr: SocketAddr = format!("127.0.0.1:{relay_port}").parse().unwrap();
+
+        let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // 1. Send packet to echo_addr (non-443) -> should succeed
+        let payload = b"dns-query";
+        let pkt = build_socks5_udp_packet(echo_addr, payload);
+        client_udp.send_to(&pkt, relay_addr).await.unwrap();
+
+        let mut resp = [0u8; 256];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), client_udp.recv_from(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, echoed_payload) = parse_socks5_udp_packet(&resp[..n]).unwrap();
+        assert_eq!(echoed_payload, payload);
+
+        // 2. Send packet to port 443 -> should be blocked (QUIC drop)
+        let quic_addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let quic_pkt = build_socks5_udp_packet(quic_addr, b"quic-init");
+        client_udp.send_to(&quic_pkt, relay_addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert_eq!(ctx.stats.snapshot().routed_blocked, 1);
 
         cancel.cancel();
         let _ = server_task.await;

@@ -132,3 +132,14 @@ pub fn protect_stream(stream: &tokio::net::TcpStream) {
 
 #[cfg(not(target_os = "android"))]
 pub fn protect_stream(_stream: &tokio::net::TcpStream) {}
+
+#[cfg(target_os = "android")]
+pub fn protect_udp(socket: &tokio::net::UdpSocket) {
+    use std::os::unix::io::AsRawFd;
+    if let Some(cb) = *PROTECT_CB.lock() {
+        let _ = cb(socket.as_raw_fd());
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn protect_udp(_socket: &tokio::net::UdpSocket) {}
