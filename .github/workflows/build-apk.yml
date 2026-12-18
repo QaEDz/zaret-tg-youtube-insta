@@ -60,6 +60,23 @@ jobs:
         run: |
           cargo ndk -t arm64-v8a -t armeabi-v7a -o ../app/src/main/jniLibs build --release
 
+      - name: Build libbyedpi.so (ByeDPI C engine)
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          git clone --depth 1 https://github.com/hufrea/byedpi.git /tmp/byedpi
+          rm -f /tmp/byedpi/win_service.c
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a
+          "$NDK_BIN/aarch64-linux-android24-clang" -shared -fPIC -std=c99 -O2 -DANDROID_APP \
+            -I/tmp/byedpi /tmp/byedpi/*.c byedpi-jni/byedpi-jni.c \
+            -Wl,--wrap=daemon -Wl,-z,max-page-size=16384 -landroid -llog -ldl \
+            -o app/src/main/jniLibs/arm64-v8a/libbyedpi.so
+          "$NDK_BIN/armv7a-linux-androideabi21-clang" -shared -fPIC -std=c99 -O2 -DANDROID_APP \
+            -I/tmp/byedpi /tmp/byedpi/*.c byedpi-jni/byedpi-jni.c \
+            -Wl,--wrap=daemon -Wl,-z,max-page-size=16384 -landroid -llog -ldl \
+            -o app/src/main/jniLibs/armeabi-v7a/libbyedpi.so
+
       - name: Build libhev-socks5-tunnel.so (TUN -> SOCKS5 bridge)
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}

@@ -87,6 +87,9 @@ pub struct DpiConfig {
     /// Block QUIC (UDP 443) so clients fall back to TCP/TLS where DPI desync works.
     #[serde(default = "default_true")]
     pub block_quic_udp_443: bool,
+    /// Optional local ByeDPI SOCKS5 port (e.g. 10809). When set, DpiBypass routes chain to it.
+    #[serde(default)]
+    pub byedpi_port: Option<u16>,
 }
 
 fn default_true() -> bool {
@@ -110,6 +113,7 @@ impl Default for DpiConfig {
             delay_ms: default_delay_ms(),
             split_http_host: true,
             block_quic_udp_443: true,
+            byedpi_port: None,
         }
     }
 }

@@ -22,6 +22,8 @@ data class RouterSettings(
     val dpiSplitSni: Boolean = true,
     val dpiDelayMs: Int = 15,
     val blockQuicUdp443: Boolean = true,
+    val byedpiPort: Int = 10809,
+    val byedpiArgs: String = "-d1 -d3:5:3+s -r1+s -a1",
     val upstreamEnabled: Boolean = false,
     val upstreamScheme: String = "socks5",
     val upstreamHost: String = "",
@@ -73,6 +75,7 @@ data class RouterSettings(
                     .put("delay_ms", dpiDelayMs)
                     .put("split_http_host", true)
                     .put("block_quic_udp_443", blockQuicUdp443)
+                    .put("byedpi_port", if (dpiEnabled) byedpiPort else JSONObject.NULL)
             )
             .put(
                 "upstream",
@@ -95,7 +98,10 @@ data class RouterSettings(
                     .put("dpi_fallback_to_upstream", false)
             )
             .put("custom_rules", customRules)
-            .put("default_action", "direct")
+            .put(
+                "default_action",
+                if (dpiEnabled && allowedPackages().isNotEmpty()) "dpi_bypass" else "direct"
+            )
             .toString()
     }
 
@@ -161,6 +167,9 @@ class SettingsStore(context: Context) {
             dpiSplitSni = prefs.getBoolean("dpi_split_sni", true),
             dpiDelayMs = prefs.getInt("dpi_delay_ms", 15),
             blockQuicUdp443 = prefs.getBoolean("block_quic_udp_443", true),
+            byedpiPort = prefs.getInt("byedpi_port", 10809),
+            byedpiArgs = prefs.getString("byedpi_args", "-d1 -d3:5:3+s -r1+s -a1")
+                ?: "-d1 -d3:5:3+s -r1+s -a1",
             upstreamEnabled = prefs.getBoolean("upstream_enabled", false),
             upstreamScheme = prefs.getString("upstream_scheme", "socks5") ?: "socks5",
             upstreamHost = prefs.getString("upstream_host", "") ?: "",
@@ -189,6 +198,8 @@ class SettingsStore(context: Context) {
             .putBoolean("dpi_split_sni", s.dpiSplitSni)
             .putInt("dpi_delay_ms", s.dpiDelayMs)
             .putBoolean("block_quic_udp_443", s.blockQuicUdp443)
+            .putInt("byedpi_port", s.byedpiPort)
+            .putString("byedpi_args", s.byedpiArgs)
             .putBoolean("upstream_enabled", s.upstreamEnabled)
             .putString("upstream_scheme", s.upstreamScheme)
             .putString("upstream_host", s.upstreamHost)

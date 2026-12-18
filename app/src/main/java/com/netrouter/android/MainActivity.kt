@@ -172,6 +172,7 @@ private fun NetRouterApp(
     val tgRunning by RouterVpnService.tgRunning.collectAsState()
     val tgLinkState by RouterVpnService.tgLink.collectAsState()
     val tunnelRunning by RouterVpnService.tunnelRunning.collectAsState()
+    val byedpiRunning by RouterVpnService.byedpiRunning.collectAsState()
     val status by RouterVpnService.statusMessage.collectAsState()
     val stats by RouterVpnService.stats.collectAsState()
     val logs by RouterVpnService.logs.collectAsState()
@@ -225,6 +226,7 @@ private fun NetRouterApp(
                     isRunning = isRunning,
                     tgRunning = tgRunning,
                     tunnelRunning = tunnelRunning,
+                    byedpiRunning = byedpiRunning,
                     tgLink = effectiveTgLink,
                     status = status,
                     stats = stats,
@@ -252,6 +254,7 @@ private fun DashboardTab(
     isRunning: Boolean,
     tgRunning: Boolean,
     tunnelRunning: Boolean,
+    byedpiRunning: Boolean,
     tgLink: String,
     status: String,
     stats: RouterStats,
@@ -288,6 +291,11 @@ private fun DashboardTab(
                     "TUN-мост (hev-socks5-tunnel): ${if (tunnelRunning) "активен" else "остановлен"}",
                     style = MaterialTheme.typography.bodySmall,
                     color = if (tunnelRunning) Color(0xFF3DDC84) else Color.Gray
+                )
+                Text(
+                    "ByeDPI (127.0.0.1:${settings.byedpiPort}): ${if (byedpiRunning) "активен" else "остановлен"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (byedpiRunning) Color(0xFF3DDC84) else Color.Gray
                 )
                 Spacer(Modifier.height(4.dp))
                 Button(
@@ -429,27 +437,49 @@ private fun ProxyAndDpiTab(
         )
 
         Spacer(Modifier.height(8.dp))
-        Text("DPI Bypass (YouTube / Discord)", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-        ToggleRow("Фрагментация TLS ClientHello", settings.dpiEnabled) { v ->
+        Text("ByeDPI (YouTube / Discord)", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+        ToggleRow("Включить ByeDPI", settings.dpiEnabled) { v ->
             onUpdate { it.copy(dpiEnabled = v) }
-        }
-        ToggleRow("Разделять внутри SNI", settings.dpiSplitSni) { v ->
-            onUpdate { it.copy(dpiSplitSni = v) }
         }
         ToggleRow("Блокировать QUIC (UDP 443)", settings.blockQuicUdp443) { v ->
             onUpdate { it.copy(blockQuicUdp443 = v) }
         }
         OutlinedTextField(
-            value = settings.dpiDelayMs.toString(),
-            onValueChange = { v ->
-                val d = v.filter(Char::isDigit).toIntOrNull() ?: 15
-                onUpdate { it.copy(dpiDelayMs = d.coerceIn(0, 200)) }
-            },
-            label = { Text("Задержка между сегментами (мс)") },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            value = settings.byedpiArgs,
+            onValueChange = { v -> onUpdate { it.copy(byedpiArgs = v) } },
+            label = { Text("Стратегия ByeDPI (аргументы)") },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true
         )
+        Text("Быстрые пресеты ByeDPI:", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            val p1 = "-d1 -d3:5:3+s -r1+s -a1"
+            val p2 = "-o1 -r1+s -s1+s -d3+s -a1"
+            FilterChip(
+                selected = settings.byedpiArgs.trim() == p1,
+                onClick = { onUpdate { it.copy(byedpiArgs = p1) } },
+                label = { Text("Disorder+TLS") }
+            )
+            FilterChip(
+                selected = settings.byedpiArgs.trim() == p2,
+                onClick = { onUpdate { it.copy(byedpiArgs = p2) } },
+                label = { Text("OOB+Split") }
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            val p3 = "-o1 -a1 -At,r,s,c -f-1 -r1+s -a1"
+            val p4 = "-d1 -s1+s -d3+s -s6+s -s9+s -s12+s -a1"
+            FilterChip(
+                selected = settings.byedpiArgs.trim() == p3,
+                onClick = { onUpdate { it.copy(byedpiArgs = p3) } },
+                label = { Text("Auto+Fake") }
+            )
+            FilterChip(
+                selected = settings.byedpiArgs.trim() == p4,
+                onClick = { onUpdate { it.copy(byedpiArgs = p4) } },
+                label = { Text("Multisplit") }
+            )
+        }
 
         OutlinedTextField(
             value = settings.customRulesText,

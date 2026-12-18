@@ -1,3 +1,6 @@
 -keep class com.sun.jna.** { *; }
 -keep interface com.netrouter.android.NetRouterLibrary { *; }
+-keep interface com.netrouter.android.TgProxyLibrary { *; }
 -keepclassmembers class * extends com.sun.jna.Structure { *; }
+-keep class com.netrouter.android.ByeDpiNative { *; }
+-keep class hev.htproxy.TProxyService { *; }

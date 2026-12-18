@@ -1,4 +1,4 @@
-use crate::config::{RouteAction, RouterConfig};
+use crate::config::{ProxyScheme, RouteAction, RouterConfig, UpstreamConfig};
 use crate::dpi::write_with_dpi_split;
 use crate::router::decide_route;
 use crate::state::{protect_udp, LogRing, RouterStats};
@@ -155,6 +155,7 @@ async fn handle_socks_client(
         _ => target.clone(),
     };
 
+    let mut used_byedpi = false;
     let mut upstream = match decision.action {
         RouteAction::Block => {
             ctx.stats.routed_blocked.fetch_add(1, Ordering::Relaxed);
@@ -184,26 +185,75 @@ async fn handle_socks_client(
         }
         RouteAction::DpiBypass => {
             ctx.stats.routed_dpi_bypass.fetch_add(1, Ordering::Relaxed);
-            ctx.logs.push(
-                "INFO",
-                &format!(
-                    "DPI_BYPASS {display_host}:{} ({})",
-                    target.port(),
-                    decision.matched_rule
-                ),
-            );
-            match connect_direct(&target, cfg.direct_timeout_ms).await {
-                Ok(s) => s,
-                Err(err) => {
-                    ctx.stats.connections_failed.fetch_add(1, Ordering::Relaxed);
-                    ctx.logs.push(
-                        "WARN",
-                        &format!(
-                            "DPI_BYPASS connect failed {display_host}:{}: {err}",
-                            target.port()
-                        ),
-                    );
-                    return;
+            if let Some(byedpi_port) = cfg.dpi.byedpi_port.filter(|&p| p > 0) {
+                let byedpi_cfg = UpstreamConfig {
+                    enabled: true,
+                    scheme: ProxyScheme::Socks5,
+                    host: "127.0.0.1".to_string(),
+                    port: byedpi_port,
+                    username: None,
+                    password: None,
+                    connect_timeout_ms: cfg.direct_timeout_ms,
+                };
+                match connect_via_upstream(&upstream_target, &byedpi_cfg).await {
+                    Ok(s) => {
+                        used_byedpi = true;
+                        ctx.logs.push(
+                            "INFO",
+                            &format!(
+                                "BYEDPI {display_host}:{} -> 127.0.0.1:{byedpi_port} ({})",
+                                target.port(),
+                                decision.matched_rule
+                            ),
+                        );
+                        s
+                    }
+                    Err(err) => {
+                        ctx.logs.push(
+                            "WARN",
+                            &format!(
+                                "BYEDPI connect failed ({err}), fallback direct DPI for {display_host}:{}",
+                                target.port()
+                            ),
+                        );
+                        match connect_direct(&target, cfg.direct_timeout_ms).await {
+                            Ok(s) => s,
+                            Err(err2) => {
+                                ctx.stats.connections_failed.fetch_add(1, Ordering::Relaxed);
+                                ctx.logs.push(
+                                    "WARN",
+                                    &format!(
+                                        "DPI_BYPASS connect failed {display_host}:{}: {err2}",
+                                        target.port()
+                                    ),
+                                );
+                                return;
+                            }
+                        }
+                    }
+                }
+            } else {
+                ctx.logs.push(
+                    "INFO",
+                    &format!(
+                        "DPI_BYPASS {display_host}:{} ({})",
+                        target.port(),
+                        decision.matched_rule
+                    ),
+                );
+                match connect_direct(&target, cfg.direct_timeout_ms).await {
+                    Ok(s) => s,
+                    Err(err) => {
+                        ctx.stats.connections_failed.fetch_add(1, Ordering::Relaxed);
+                        ctx.logs.push(
+                            "WARN",
+                            &format!(
+                                "DPI_BYPASS connect failed {display_host}:{}: {err}",
+                                target.port()
+                            ),
+                        );
+                        return;
+                    }
                 }
             }
         }
@@ -232,7 +282,7 @@ async fn handle_socks_client(
     };
 
     if !initial_data.is_empty() {
-        let write_res = if decision.action == RouteAction::DpiBypass {
+        let write_res = if decision.action == RouteAction::DpiBypass && !used_byedpi {
             write_with_dpi_split(&mut upstream, initial_data, &cfg.dpi).await
         } else {
             let res = upstream.write_all(initial_data).await;
@@ -739,6 +789,48 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         assert_eq!(ctx.stats.snapshot().routed_blocked, 1);
+
+        cancel.cancel();
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn socks5_router_chains_dpi_bypass_to_byedpi_socks5() {
+        let byedpi_addr = spawn_socks5_echo_upstream().await;
+        let router_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let router_addr = router_listener.local_addr().unwrap();
+
+        let mut cfg = RouterConfig::default();
+        cfg.dpi.byedpi_port = Some(byedpi_addr.port());
+        let ctx = Arc::new(RouterContext::new(cfg));
+        let cancel = CancellationToken::new();
+        let server_task = tokio::spawn(run_socks_server(
+            Arc::clone(&ctx),
+            router_listener,
+            cancel.clone(),
+        ));
+
+        let mut client = TcpStream::connect(router_addr).await.unwrap();
+        client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut g_reply = [0u8; 2];
+        client.read_exact(&mut g_reply).await.unwrap();
+
+        let domain = b"www.youtube.com";
+        let mut req = vec![0x05, 0x01, 0x00, 0x03, domain.len() as u8];
+        req.extend_from_slice(domain);
+        req.extend_from_slice(&443u16.to_be_bytes());
+        client.write_all(&req).await.unwrap();
+        let mut c_reply = [0u8; 10];
+        client.read_exact(&mut c_reply).await.unwrap();
+        assert_eq!(c_reply[1], 0x00);
+
+        let hello = build_test_client_hello("www.youtube.com");
+        client.write_all(&hello).await.unwrap();
+        let mut echoed = vec![0u8; hello.len()];
+        client.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed, hello);
+
+        assert_eq!(ctx.stats.snapshot().routed_dpi_bypass, 1);
 
         cancel.cancel();
         let _ = server_task.await;

@@ -45,6 +45,9 @@ class RouterVpnService : VpnService() {
         private val _tunnelRunning = MutableStateFlow(false)
         val tunnelRunning: StateFlow<Boolean> = _tunnelRunning
 
+        private val _byedpiRunning = MutableStateFlow(false)
+        val byedpiRunning: StateFlow<Boolean> = _byedpiRunning
+
         private val _stats = MutableStateFlow(RouterStats())
         val stats: StateFlow<RouterStats> = _stats
 
@@ -58,6 +61,7 @@ class RouterVpnService : VpnService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var tunInterface: ParcelFileDescriptor? = null
     private var pollJob: Job? = null
+    private var byedpiThread: Thread? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -114,6 +118,27 @@ class RouterVpnService : VpnService() {
         }
         _tgRunning.value = tgStarted
         _tgLink.value = activeTgLink
+
+        // 1b. Start embedded ByeDPI engine (127.0.0.1:byedpiPort) for YouTube / Discord
+        if (settings.dpiEnabled) {
+            val extraArgs = settings.byedpiArgs
+                .trim()
+                .split(Regex("\\s+"))
+                .filter { it.isNotEmpty() }
+            val argv = (listOf("ciadpi", "-i", "127.0.0.1", "-p", settings.byedpiPort.toString()) + extraArgs)
+                .toTypedArray()
+            _byedpiRunning.value = true
+            byedpiThread = Thread({
+                runCatching { ByeDpiNative.jniStartProxy(argv) }
+                _byedpiRunning.value = false
+            }, "byedpi-worker").apply {
+                isDaemon = true
+                start()
+            }
+            runCatching { Thread.sleep(150) }
+        } else {
+            _byedpiRunning.value = false
+        }
 
         // 2. Register VpnService.protect(fd) so Rust outbound sockets never loop into TUN.
         NativeRouter.setProtectCallback { fd -> protect(fd) }
@@ -210,6 +235,11 @@ class RouterVpnService : VpnService() {
         runCatching { tunInterface?.close() }
         tunInterface = null
         runCatching { NativeRouter.stop() }
+        if (_byedpiRunning.value || byedpiThread != null) {
+            runCatching { ByeDpiNative.jniStopProxy() }
+            byedpiThread = null
+            _byedpiRunning.value = false
+        }
         if (_tgRunning.value) {
             runCatching { NativeTgProxy.stop() }
             _tgRunning.value = false
