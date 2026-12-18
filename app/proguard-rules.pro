@@ -1,0 +1,3 @@
+-keep class com.sun.jna.** { *; }
+-keep interface com.netrouter.android.NetRouterLibrary { *; }
+-keepclassmembers class * extends com.sun.jna.Structure { *; }

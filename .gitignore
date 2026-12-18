@@ -1,0 +1,25 @@
+# Rust build artifacts
+rust-core/target/
+**/target/
+
+# Android / Gradle build artifacts
+.gradle/
+build/
+app/build/
+app/release/
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Native libraries built in CI
+app/src/main/jniLibs/
+
+# Local IDE / SDK / signing secrets
+local.properties
+.idea/
+*.iml
+*.keystore
+*.jks
+.DS_Store
+Thumbs.db

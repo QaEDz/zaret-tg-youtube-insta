@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">zaret-tg-youtube-insta</string>
+    <string name="vpn_channel_name">NetRouter VPN</string>
+    <string name="vpn_channel_desc">Статус локального VPN-маршрутизатора</string>
+</resources>
